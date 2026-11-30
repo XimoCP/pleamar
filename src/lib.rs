@@ -18,6 +18,7 @@ mod lsp;
 mod luau_types;
 pub mod gpu;
 mod agent;
+mod hint;
 #[cfg(target_os = "linux")]
 pub mod dmabuf;
 mod lens;
