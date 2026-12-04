@@ -3006,6 +3006,14 @@ pub static LOGIC_HEARS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::
 /// read where it is said, so the logic hears it in its place among what is said around it.
 pub static SAID_FACTS: std::sync::Mutex<Vec<(&'static str, Option<FactType>)>> = std::sync::Mutex::new(Vec::new());
 
+/// How many scenes have been sent to the render to be shown: the first, and each one read again
+/// from its files (a reading with more rows is the same scene, and does not count).
+pub static SCENES_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The last of them that is on screen: put in place and a frame of it painted with its texts
+/// laid out (`render`). When it reaches `SCENES_SENT` the logic hears `shown`, and a logic that
+/// starts then hears it as it starts (`logic_luau`).
+pub static SCENES_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Default)]
 pub struct Scene {
     /// The scenes brought into this one (`import scene "bar.plm" as Bar`, G22): the name it
@@ -3124,6 +3132,10 @@ pub struct Scene {
     /// The `for`s over a big model that made only the rows their list has reached
     /// (`language::rows`): when one goes past them, the scene is read again with more.
     pub rows: Rows,
+    /// Where it was read from, and what that reading took from the disk: a scene let go by
+    /// the render is kept with it, and given back when its files say the same again
+    /// (`scenes::from_file`). None for a scene not read from a file.
+    pub origin: Option<Box<crate::language::inputs::Origin>>,
 }
 
 /// The rows not made yet of a scene read from a file (`language::rows`).
@@ -3900,6 +3912,10 @@ pub enum Event {
     /// A code block's «Copy» was pressed (`code_block:`): the code, already on the clipboard.
     Copied(String),
     Focus(bool),
+    /// A scene is on screen: put in place and a frame of it painted with its texts laid out
+    /// (the first one, and each one read again from its files). Its number in
+    /// `SCENES_SENT`: the logic says `shown` once for each.
+    Shown(u64),
     /// Something dropped on a zone: (zone, type, content).
     Received(&'static str, String, String),
     Alarm(&'static str),

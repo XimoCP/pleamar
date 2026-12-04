@@ -752,6 +752,9 @@ pub struct LuauScript {
     /// what only the new scene declares fails when it lands before that scene (a branch
     /// switched under a running shell), so it is tried again with the next scene that loads.
     stale: bool,
+    /// The last scene it said `shown` for (`SCENES_SHOWN`): once for each, whether it heard it
+    /// as it started or from the render.
+    shown_told: u64,
 }
 
 /// Who hears what a logic writes on a plugin's boundary. A plugin's logic, the
@@ -853,7 +856,7 @@ fn qualified_listener(prefix: &Option<String>, what: &str) -> String {
 
 impl LuauScript {
     pub fn new(scene: &str, logic: &str, tx: Sender<ToRender>, to_logic: Sender<Event>, blocked: Arc<AtomicBool>) -> Self {
-        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false }
+        LuauScript { scene: scene.to_owned(), logic: logic.to_owned(), tx, to_logic, blocked, lua: None, c: Arc::default(), prefix: None, wants_frames: Arc::default(), plugins: Vec::new(), definition: None, frontier: Frontier::default(), mailbox: None, stale: false, shown_told: 0 }
     }
 
     /// A plugin's logic. The number is so that its timers and processes are not
@@ -861,7 +864,7 @@ impl LuauScript {
     fn for_plugin(&self, p: &crate::scene::Plugin, number: usize) -> Self {
         // A scene brought in is a scene, not a library's plugin: its permissions are a scene's.
         let c = Shared { next: (number as u32 + 1) * 1_000_000, plugin: (!p.brought).then(|| p.name.clone()), ..Default::default() };
-        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false }
+        LuauScript { scene: self.scene.clone(), logic: p.logic.to_string_lossy().into_owned(), tx: self.tx.clone(), to_logic: self.to_logic.clone(), blocked: self.blocked.clone(), lua: None, c: Arc::new(Mutex::new(c)), prefix: Some(p.name.clone()), wants_frames: Arc::default(), plugins: Vec::new(), definition: Some(p.clone()), frontier: Frontier { owner: Some(self.to_logic.clone()), plugins: Arc::default(), sender: p.brought.then(|| p.name.clone()) }, mailbox: None, stale: false, shown_told: 0 }
     }
 
     /// Sets a plugin running on its thread. From there it tends its mailbox and its timers.
@@ -1171,6 +1174,15 @@ impl LuauScript {
                 match &self.prefix {
                     Some(p) => println!("logic  · plugin '{p}' · permissions · {}", describe(&c.permissions)),
                     None => println!("logic  · permissions · {}", describe(&c.permissions)),
+                }
+                drop(c);
+                // Started with its scene already on screen (saved alone, or after the scene it came
+                // with was shown): it hears `shown` now. With a scene still on its way (a theme
+                // swapped: the scene first, then its logic), it hears it when that one is shown.
+                let shown = crate::scene::SCENES_SHOWN.load(Ordering::SeqCst);
+                if shown > 0 && shown == crate::scene::SCENES_SENT.load(Ordering::SeqCst) {
+                    self.shown_told = shown;
+                    self.dispatch("shown", Value::Nil);
                 }
             }
             Err(e) => {
@@ -2309,6 +2321,12 @@ impl Script for LuauScript {
             Event::Link(href) => self.dispatch_text("link", href),
             Event::Copied(code) => self.dispatch_text("copy", code),
             Event::Focus(yes) => self.dispatch(if yes { "focus" } else { "blur" }, Value::Nil),
+            Event::Shown(n) => {
+                if n > self.shown_told {
+                    self.shown_told = n;
+                    self.dispatch("shown", Value::Nil);
+                }
+            }
             Event::Received(zone, kind, data) => {
                 // By its name as written: a zone in a copy per monitor is
                 // `pool#screen1` inside, and `on("drop:pool", …)` outside.

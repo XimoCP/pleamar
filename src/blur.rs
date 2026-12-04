@@ -196,7 +196,7 @@ pub fn default_plan() -> Plan {
 /// Reads and checks a frosting. The error comes with the line inside the file.
 /// `shown` is how the scene wrote its path.
 pub fn load(path: &std::path::Path, shown: &str, passes: &[Pass], reach: f32) -> Result<Plan, String> {
-    let source = std::fs::read_to_string(path).map_err(|e| format!("{shown} cannot be read: {e}"))?;
+    let source = crate::language::inputs::read_to_string(path).map_err(|e| format!("{shown} cannot be read: {e}"))?;
     build(&source, shown, passes, reach)
 }
 

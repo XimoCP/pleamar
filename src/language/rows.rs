@@ -78,6 +78,14 @@ pub fn wanted(path: &str, model: &str) -> usize {
     WANTED.lock().unwrap().as_ref().and_then(|w| w.get(path)).and_then(|w| w.get(model).or_else(|| w.get(ALL))).copied().unwrap_or(0)
 }
 
+/// What the readings of the scene at `path` are asked to make now, in words: two readings
+/// with the same words, of the same files, make the same rows.
+pub fn asked(path: &str) -> String {
+    let mut w: Vec<(String, usize)> = WANTED.lock().unwrap().as_ref().and_then(|w| w.get(path)).map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect()).unwrap_or_default();
+    w.sort();
+    format!("{:?} {w:?}", first())
+}
+
 /// The scene at `path` reads only with all its rows (something names a row past the first
 /// ones): from now on, its readings make them all.
 pub fn all(path: &str) {

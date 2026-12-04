@@ -84,7 +84,7 @@ pub struct UserShader {
 /// already written for whoever wrote it.
 /// `shown` is how the scene wrote its path: that is what the error says.
 pub fn load(path: &Path, shown: &str, index: usize) -> Result<UserShader, String> {
-    let source = std::fs::read_to_string(path).map_err(|e| format!("{shown} cannot be read: {e}"))?;
+    let source = crate::language::inputs::read_to_string(path).map_err(|e| format!("{shown} cannot be read: {e}"))?;
     let module = check(&source, shown)?;
     // Its own names, to prefix them. Taken from what naga read, not guessed;
     // the prelude's are pleamar's.

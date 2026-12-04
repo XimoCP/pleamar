@@ -106,7 +106,7 @@ pub struct Manifest {
 /// Reads `dir/pleamar-lib`; the error says what is wrong in it.
 pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     let file = dir.join(MANIFEST);
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("{} has no manifest ({}): {e}. A library is a folder with a '{MANIFEST}' file that says `name`, `version` and `language`", dir.display(), file.display()))?;
+    let text = super::inputs::read_to_string(&file).map_err(|e| format!("{} has no manifest ({}): {e}. A library is a folder with a '{MANIFEST}' file that says `name`, `version` and `language`", dir.display(), file.display()))?;
     let (mut name, mut version, mut language) = (None, None, None);
     for (k, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -162,7 +162,7 @@ fn resolve_with(command_line: &[PathBuf], spec: &str, version: Option<&str>, sce
         None => None,
     };
     let path = search_path_with(command_line, scene_dir);
-    let Some((root, _)) = path.iter().map(|(d, from)| (d.join(name), *from)).find(|(d, _)| d.is_dir()) else {
+    let Some((root, _)) = path.iter().map(|(d, from)| (d.join(name), *from)).find(|(d, _)| super::inputs::is_dir(d)) else {
         let looked: Vec<String> = path.iter().map(|(d, from)| format!("{} ({from})", d.display())).collect();
         return Err(format!("cannot find the library '{name}': looked in {}. Install it there, or say where with --lib DIR or PLEAMAR_LIB_PATH", looked.join(", ")));
     };
@@ -180,7 +180,7 @@ fn resolve_with(command_line: &[PathBuf], spec: &str, version: Option<&str>, sce
         }
     }
     let file = root.join(format!("{sub}.plm"));
-    if !file.is_file() {
+    if !super::inputs::is_file(&file) {
         return Err(format!("the library '{name}' {} (in {}) has no '{sub}.plm'", manifest.version, root.display()));
     }
     let file = file.canonicalize().map_err(|e| format!("{}: {e}", file.display()))?;

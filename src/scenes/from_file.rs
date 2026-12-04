@@ -62,6 +62,81 @@ fn read_file(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
     }
 }
 
+/// A reading of the scene at `path` that notes what it took from the disk (`language::inputs`)
+/// and says where it comes from (`Scene::origin`): the render, when it lets the scene go, hands
+/// it to `keep`. The files it returns are the ones to watch: the scene's and what they attach.
+fn read_noted(path: &str) -> Result<(Scene, Vec<std::path::PathBuf>), String> {
+    let (r, noted) = crate::language::inputs::noting(|| read_file(path));
+    let (mut e, mut files) = r?;
+    files.extend(e.attachments.iter().cloned());
+    // Asked after reading: a scene that only reads with all its rows asked for them while it was read.
+    let rows = crate::language::rows::asked(path);
+    e.origin = Some(Box::new(crate::language::inputs::Origin { path: path.to_owned(), rows, noted, files: files.clone(), prepared: None }));
+    Ok((e, files))
+}
+
+/// What the render would work out of a scene when it arrives, worked out where it was read
+/// (`render::prepare_readers`) and kept with it; a scene given back has it already, and it is
+/// only put in place again.
+pub fn prepare(e: &mut Scene) {
+    match e.origin.as_ref().and_then(|o| o.prepared.as_ref()) {
+        Some(p) => crate::render::put_prepared(p),
+        None => {
+            let p = crate::render::prepare_readers(e);
+            if let Some(o) = e.origin.as_mut() {
+                o.prepared = Some(p);
+            }
+        }
+    }
+}
+
+/// The scenes the render let go, newest first (`keep`): a theme swapped and swapped back, a
+/// file saved and put back as it was, is given back (`kept`) instead of compiled again —seconds
+/// for a big scene—. The render lets go of a scene exactly as it arrived (it never changes it).
+static KEPT: std::sync::Mutex<Vec<Scene>> = std::sync::Mutex::new(Vec::new());
+
+/// How many scenes are kept besides the one shown: `PLEAMAR_SCENES_KEPT` (2; 0 keeps none).
+/// Each is as big as the scene in memory.
+fn scenes_kept() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PLEAMAR_SCENES_KEPT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
+/// A scene the render has let go: kept, if it was read from a file, with the newest; the
+/// oldest past `PLEAMAR_SCENES_KEPT` is let go. Called where the render lets go of it, off its thread.
+pub fn keep(scene: Scene) {
+    let n = scenes_kept();
+    // One read with fewer rows than are asked for now (more rows were made since) will never
+    // be given back: it would only take the place of one that may.
+    if n == 0 || scene.origin.as_ref().is_none_or(|o| o.rows != crate::language::rows::asked(&o.path)) {
+        return;
+    }
+    let gone = {
+        let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        k.insert(0, scene);
+        let past = k.len().min(n);
+        k.split_off(past)
+    };
+    drop(gone);
+}
+
+/// A kept scene of `path` whose files say now what they said when it was read, with the rows
+/// asked for now: taken out (the render will hand it back when it lets it go again), with
+/// what its reading left said outside it said again, and the files to watch for it.
+fn kept(path: &str) -> Option<(Scene, Vec<std::path::PathBuf>)> {
+    let rows = crate::language::rows::asked(path);
+    let mut k = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = k.iter().position(|e| e.origin.as_ref().is_some_and(|o| o.path == path && o.rows == rows && o.noted.same_now()))?;
+    let mut e = k.remove(at);
+    drop(k);
+    // Read again with more rows once, it is not that now: it is a scene saved.
+    e.rows.grown = false;
+    let o = e.origin.as_ref()?;
+    o.noted.say_again();
+    let files = o.files.clone();
+    Some((e, files))
+}
+
 /// Held while the scene is read again and sent (a save, more rows): what is sent last is
 /// what was read last.
 static READING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -104,13 +179,13 @@ pub fn grow_rows(scene: &Scene, count_of: &dyn Fn(&RowsMade) -> usize, to_render
         {
             let _turn = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let t0 = std::time::Instant::now();
-            match read_file(&path) {
+            match read_noted(&path) {
                 Ok((mut e, _)) => {
                     e.shrink();
                     e.rows.grown = true;
                     println!("rows   · more rows made ({}): read again in {:.0} ms", said.join(", "), t0.elapsed().as_secs_f32() * 1000.0);
                     let _ = to_logic.send(new_scene(&e));
-                    crate::render::prepare_readers(&e);
+                    prepare(&mut e);
                     let _ = to_render.send(ToRender::Scene(e));
                 }
                 Err(m) => eprintln!("rows   · the scene could not be read again with more rows ({}):\n{m}", said.join(", ")),
@@ -124,10 +199,9 @@ pub fn grow_rows(scene: &Scene, count_of: &dyn Fn(&RowsMade) -> usize, to_render
 }
 
 fn compile(path: &str) -> Result<Scene, String> {
-    let (mut e, mut files) = read_file(path)?;
+    let (mut e, files) = read_noted(path)?;
     e.shrink();
     crate::alloc_report::say(&format!("the scene read ({} properties, {} instructions)", e.props.len(), e.instrs.len()), &[]);
-    files.extend(e.attachments.iter().cloned());
     *FILES.lock().unwrap() = Some((path.to_owned(), files));
     note_plugins(path, &e);
     Ok(e)
@@ -305,6 +379,10 @@ fn watch_binary() {
     });
 }
 
+/// When the files of the scene last sent to the render were seen changed: the render says how
+/// long after that it was on screen.
+pub static RELOAD_SEEN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
 /// What the logic is told when the scene it runs with has been reloaded.
 pub fn new_scene(e: &Scene) -> Event {
     Event::NewScene(e.facts.clone(), e.texts.clone(), e.permissions.clone(), e.models.clone(), e.types.clone(), e.plugins.clone(), e.signals.iter().map(|s| s.0).collect(), e.services.clone(), e.translations.clone())
@@ -324,6 +402,9 @@ struct Turn {
     seen: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
     /// The scene's watcher has seen a change and is reading it.
     reading: bool,
+    /// And the files have settled: it is being compiled now. That always ends, however long it
+    /// takes (seconds, for a big scene): the logic waits for it with no limit.
+    compiling: bool,
     /// Logic files that changed meanwhile: the scene's watcher sends them after the scene.
     waiting: Vec<std::path::PathBuf>,
     /// Since when they wait.
@@ -337,10 +418,13 @@ impl Turn {
         self.reading || self.seen.iter().any(|(f, d)| modified(f).is_some_and(|now| Some(now) != *d))
     }
 
-    /// Whether a changed logic waits for the scene: while it comes, and not for long. A scene
-    /// that never settles (a file of it left empty) must not keep the logic from reloading.
+    /// Whether a changed logic waits for the scene: while it is compiled, and while it comes,
+    /// not for long. A scene that never settles (a file of it left empty) must not keep the logic
+    /// from reloading. One being compiled always arrives: a new logic started against the old
+    /// scene while the new one was compiled (a theme swapped: a big scene takes seconds) named
+    /// what only the new one declares, and started again when it came.
     fn holds(&self) -> bool {
-        self.scene_coming() && self.since.is_none_or(|t| t.elapsed() < Duration::from_secs(2))
+        self.compiling || self.scene_coming() && self.since.is_none_or(|t| t.elapsed() < Duration::from_secs(2))
     }
 
     fn take(&mut self) -> Vec<std::path::PathBuf> {
@@ -450,18 +534,27 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
             });
             let date = |v: &[std::path::PathBuf]| v.iter().map(|r| std::fs::metadata(r).and_then(|m| m.modified()).ok()).collect::<Vec<_>>();
             let mut last = date(&watched);
+            let mut stale_in_a_row = 0;
             scene_turn.lock().unwrap().seen = watched.iter().cloned().zip(last.iter().copied()).collect();
             loop {
-                std::thread::sleep(Duration::from_millis(250));
+                // Eight times a second: looking at a hundred files' dates costs well under a
+                // millisecond, and a theme swapped is seen sooner.
+                std::thread::sleep(Duration::from_millis(120));
                 let mut now = date(&watched);
                 if now == last || now.iter().all(Option::is_none) {
                     continue;
                 }
+                let seen_at = std::time::Instant::now();
                 scene_turn.lock().unwrap().reading = true;
                 // An editor saves in several steps —truncates, writes, sometimes renames—:
                 // it waits for the file to have been still for a moment and not be empty.
                 loop {
                     std::thread::sleep(Duration::from_millis(60));
+                    // A reading thrown away (below) holds the logic until the next one; a file
+                    // that does not settle does not hold it for ever.
+                    if seen_at.elapsed() > Duration::from_secs(2) {
+                        scene_turn.lock().unwrap().compiling = false;
+                    }
                     let after = date(&watched);
                     // Only what is on disk: a library of pleamar's own
                     // (`pleamar:ui`) has no file, and taking it for one half
@@ -479,19 +572,64 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                 let read_as = now.clone();
                 let watched_before = watched.clone();
                 let t0 = std::time::Instant::now();
+                let cpu0 = crate::render::thread_cpu_ms();
+                scene_turn.lock().unwrap().compiling = true;
                 let turn = READING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                match read_file(&path) {
-                    Ok((mut e, files)) => {
+                // A scene kept whose files say the same again (a theme swapped back) is not compiled again.
+                let given_back = kept(&path);
+                let was_kept = given_back.is_some();
+                let read = match given_back {
+                    Some(k) => Ok(k),
+                    None => read_noted(&path).map(|(mut e, files)| {
                         e.shrink();
+                        (e, files)
+                    }),
+                };
+                // Written again while it was read —several files saved one after another, a theme
+                // put in place file by file—: what was read is already old, and is not sent (a
+                // scene half one thing and half the other, or an error that the next turn mends,
+                // each one more scene put in place). Read again at once; three times at most, so a
+                // file that never stops changing still shows something.
+                if date(&watched_before) != read_as && stale_in_a_row < 3 {
+                    stale_in_a_row += 1;
+                    println!("reload · its files changed while it was read: read again");
+                    drop(turn);
+                    if let Ok((e, _)) = read {
+                        // Kept all the same: a scene that was right is right again if its files go back.
+                        if e.origin.is_some() {
+                            keep(e);
+                        }
+                    }
+                    last = read_as;
+                    continue;
+                }
+                stale_in_a_row = 0;
+                match read {
+                    Ok((e, files)) => {
                         note_plugins(&path, &e);
-                        println!("reload · {path} read in {:.1} ms{}", t0.elapsed().as_secs_f32() * 1000.0, if files.len() > 1 { format!(" · with {} more files", files.len() - 1) } else { String::new() });
+                        println!(
+                            "reload · {path} {} in {:.1} ms{}",
+                            if was_kept { "given back as it was read before (not compiled again)" } else { "read" },
+                            t0.elapsed().as_secs_f32() * 1000.0,
+                            if files.len() > 1 { format!(" · with {} more files", files.len() - 1) } else { String::new() }
+                        );
+                        if crate::gpu::timing_enabled() {
+                            println!("timing · reload: {:.0} ms of this thread's CPU in it (the rest, waiting for a core)", crate::render::thread_cpu_ms() - cpu0);
+                        }
                         // It may import other things now.
                         watched = files;
-                        watched.extend(e.attachments.iter().cloned());
                         let _ = to_render.send(ToRender::ReloadError(None));
                         let _ = to_the_logic.send(new_scene(&e));
-                        // What the render would work out when it arrives, worked out here instead.
-                        crate::render::prepare_readers(&e);
+                        // What the render would work out when it arrives, worked out here instead
+                        // (or put in place again, for a scene given back).
+                        let t1 = std::time::Instant::now();
+                        let mut e = e;
+                        prepare(&mut e);
+                        if crate::gpu::timing_enabled() {
+                            println!("timing · reload: who reads what worked out in {:.0} ms", t1.elapsed().as_secs_f32() * 1000.0);
+                        }
+                        *RELOAD_SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seen_at);
+                        crate::scene::SCENES_SENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if to_render.send(ToRender::Scene(e)).is_err() {
                             return;
                         }
@@ -510,6 +648,7 @@ pub fn watch(path: String, to_render: Sender<ToRender>, to_logic: Sender<Event>)
                     let mut t = scene_turn.lock().unwrap();
                     t.seen = watched.iter().cloned().zip(last.iter().copied()).collect();
                     t.reading = false;
+                    t.compiling = false;
                     t.take()
                 };
                 if !waiting.is_empty() && to_the_logic.send(Event::ReloadLogicOf(waiting.into())).is_err() {
@@ -1318,6 +1457,39 @@ scene Headed {
             }
             assert_eq!(arrived, ["scene", "logic"], "round {k}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scene the render let go is given back while its files —an included part too— say
+    /// what they said when it was read, and compiled again when one does not: what is given
+    /// back is what reading those files again makes. A theme swapped back and forth.
+    #[test]
+    fn a_scene_let_go_is_given_back_while_its_files_say_the_same() {
+        let dir = std::env::temp_dir().join(format!("pleamar-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (scene, part) = (dir.join("kept.plm"), dir.join("part.plm"));
+        std::fs::write(&scene, "scene Kept {\n    surface { size: 10, 10 }\n    include \"part.plm\"\n}\n").unwrap();
+        let theme = |c: &str| std::fs::write(&part, format!("part Shade {{\n    box {{ from: 0, 0; size: 10, 10; color: {c} }}\n}}\n")).unwrap();
+        let path = scene.to_string_lossy().into_owned();
+        theme("#ff0000");
+        let (a, _) = super::read_noted(&path).unwrap();
+        let first = compiled(&a);
+        super::keep(a);
+        theme("#00ff00");
+        assert!(super::kept(&path).is_none(), "a part says something else now");
+        let (b, _) = super::read_noted(&path).unwrap();
+        let second = compiled(&b);
+        assert_ne!(first, second);
+        super::keep(b);
+        theme("#ff0000");
+        let (again, files) = super::kept(&path).expect("its files say what they said");
+        assert_eq!(compiled(&again), first);
+        assert!(files.iter().any(|f| f.ends_with("part.plm")), "{files:?}");
+        // Taken out while it is shown; the other one is still kept.
+        assert!(super::kept(&path).is_none());
+        theme("#00ff00");
+        assert_eq!(compiled(&super::kept(&path).expect("the other one").0), second);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

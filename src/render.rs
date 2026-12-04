@@ -605,6 +605,12 @@ pub fn run(
     let mut idle_paced = IdlePaced::default();
     let mut atlas_stale = false;
     let mut first_frame = true;
+    // The scenes put in place (not a reading with more rows), and the last one while it is
+    // not yet on screen: its number, and when it was put in place (the render's clock, and the
+    // system's for what the log says). It is on screen when a frame of it is painted with every
+    // text and picture laid out; the logic then hears `shown` (`SCENES_SHOWN`).
+    let mut scenes_placed = 0u64;
+    let mut shown_pending: Option<(u64, Instant, std::time::Instant)> = None;
     let mut texts: Vec<String> = Vec::new();
     // The language the texts are shown in right now (`locale`, with `translations`).
     let mut shown_locale: Option<usize> = None;
@@ -1144,6 +1150,7 @@ pub fn run(
                     *crate::scene::SAID_FACTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                         fresh.facts.iter().map(|(n, _)| (*n, fresh.types.iter().find(|(t, _)| t == n).map(|(_, t)| t.clone()))).collect();
                     let swapping = crate::clock::now();
+                    let swapping_real = std::time::Instant::now();
                     crate::platform::release_memory();
                     crate::platform::CURSOR_WANTED.store(fresh.wants_cursor, std::sync::atomic::Ordering::Relaxed);
                     // The properties with the same name survive the change. Found by name in
@@ -1303,8 +1310,14 @@ pub fn run(
                     );
                     // The old one is let go on a thread of its own: freeing a big scene (Atalaya's 190 000
                     // instructions with their sums) took a quarter of a second here, on the thread that paints.
+                    let grown = fresh.rows.grown;
                     let gone = std::mem::replace(&mut scene, fresh);
-                    let _ = std::thread::Builder::new().name("old scene".into()).spawn(move || drop(gone));
+                    // Or kept, to be given back if its files say the same again (`from_file::keep`).
+                    let _ = std::thread::Builder::new().name("old scene".into()).spawn(move || crate::scenes::from_file::keep(gone));
+                    if !grown {
+                        scenes_placed += 1;
+                        shown_pending = Some((scenes_placed, crate::clock::now(), swapping_real));
+                    }
                     // Read again with more rows: what the compiler made (layout's sums and springs)
                     // is put where it goes before the first frame, so the list is drawn as it was.
                     if let Some((made, _)) = &settle_made {
@@ -1394,8 +1407,9 @@ pub fn run(
                         g.set_blur(scene.blur.as_ref());
                     }
                     if hot {
-                        println!("reload · the new scene put in place in {:.1} ms", crate::clock::since(swapping).as_secs_f64() * 1000.0);
+                        println!("reload · the new scene put in place in {:.1} ms", swapping_real.elapsed().as_secs_f64() * 1000.0);
                     }
+                    let _ = swapping;
                 }
                 ToRender::Sheet(n) => {
                     let first_card = gpu.is_none();
@@ -5773,6 +5787,10 @@ pub fn run(
         }
         // An agent's action: when its steps are done and the scene has stopped
         // answering —its rules, its logic—, it is told what happened.
+        // A scene put in place and not yet on screen: told by then, whatever is painted (`shown`).
+        if let Some((_, placed, _)) = shown_pending {
+            appointments.push(placed + SHOWN_PATIENCE);
+        }
         if let Some(a) = &mut acting {
             appointments.push(now + Duration::from_millis(15));
             if a.steps.is_empty() {
@@ -7079,6 +7097,32 @@ pub fn run(
                 crate::alloc_report::say("the first frame", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
             }
         }
+        // A scene is on screen when a frame of it has been painted with nothing more asked of
+        // the workshop: every text and picture in it laid out. A surface that paints nothing (a
+        // window hidden) does not keep the logic waiting for ever: it is told after a while.
+        if let Some((n, placed, placed_real)) = shown_pending {
+            // Nothing asked of the workshop is still on its way: every text and picture this
+            // frame drew was there (one not laid out yet is asked for, and drawn as it was).
+            let laid_out = !letters.awaited();
+            // On the system's clock: a film's moves a frame at a time, and a big scene's texts
+            // take more frames to settle than a few seconds of film.
+            let late = placed_real.elapsed() >= SHOWN_PATIENCE;
+            let _ = placed;
+            if painted > 0 && laid_out || late {
+                shown_pending = None;
+                crate::scene::SCENES_SHOWN.store(n, Ordering::SeqCst);
+                let _ = to_logic.send(Event::Shown(n));
+                if n > 1 {
+                    let seen = crate::scenes::from_file::RELOAD_SEEN.lock().ok().and_then(|s| *s);
+                    println!(
+                        "reload · the new scene on screen{}: {:.0} ms after it was put in place{}",
+                        if late && !(painted > 0 && laid_out) { " (said without a frame painted: none came)" } else { "" },
+                        placed_real.elapsed().as_secs_f64() * 1000.0,
+                        seen.map_or(String::new(), |s| format!(", {:.0} ms after its files changed", s.elapsed().as_secs_f64() * 1000.0))
+                    );
+                }
+            }
+        }
         if memory_again_at.is_some_and(|at| crate::clock::now() >= at) {
             memory_again_at = None;
             crate::alloc_report::say("at rest, 3 s after the first frame", &memory_parts(&draw, &props, &facts, &texts, compose_memo.as_ref(), &zone_memo));
@@ -7333,6 +7377,9 @@ pub fn run(
 /// that has nothing yet to show (T12). A line takes it well under a millisecond, a long
 /// reply in markdown one or two; past this the frame goes without it, as before.
 const MEASURE_PATIENCE: Duration = Duration::from_millis(4);
+/// How long a scene put in place waits for a frame of it painted with its texts laid out before
+/// the logic is told it is on screen all the same (a window hidden paints nothing).
+const SHOWN_PATIENCE: Duration = Duration::from_secs(3);
 
 /// What the texts measured, into their properties. Whether any changed.
 fn take_measurements(measurements: &[(crate::scene::PropId, f32)], props: &mut [Animated]) -> bool {
@@ -8523,7 +8570,7 @@ impl Playback {
 
 /// The CPU this thread has used, in milliseconds (the wall clock also counts
 /// what it spends waiting).
-fn thread_cpu_ms() -> f64 {
+pub(crate) fn thread_cpu_ms() -> f64 {
     #[cfg(target_os = "linux")]
     {
         let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -8659,14 +8706,46 @@ static PREPARED_READERS: std::sync::Mutex<Option<PreparedReaders>> = std::sync::
 
 /// Works out, where the scene was read, what the render would work out when it arrives
 /// (`Readers::build`). The render takes it if it is for that scene, and makes its own if not.
-pub fn prepare_readers(scene: &crate::scene::Scene) {
+/// What it worked out comes back too: a scene kept (`from_file::keep`) carries it, and when it
+/// is given back it is put in place again (`put_prepared`) instead of worked out —half a
+/// second for a scene of 600 000 instructions—. The scene is the same one, where it was.
+pub fn prepare_readers(scene: &crate::scene::Scene) -> Prepared {
     let mut r = Readers::default();
     r.build(&scene.behaviors, scene.facts.len(), scene.props.len());
     let id = scene.behaviors.as_ptr() as usize ^ scene.behaviors.len();
+    let readers = ((id, scene.facts.len(), scene.props.len()), r.facts, r.props);
+    let onlookers = Onlookers::prepare(scene);
+    let prepared = Prepared { readers: readers.clone(), onlookers: onlookers.clone() };
     if let Ok(mut p) = PREPARED_READERS.lock() {
-        *p = Some(((id, scene.facts.len(), scene.props.len()), r.facts, r.props));
+        *p = Some(readers);
     }
-    Onlookers::prepare(scene);
+    if let Ok(mut p) = PREPARED_ONLOOKERS.lock() {
+        *p = Some(onlookers);
+    }
+    prepared
+}
+
+/// What `prepare_readers` worked out for a scene.
+#[derive(Clone)]
+pub struct Prepared {
+    readers: PreparedReaders,
+    onlookers: PreparedOnlookers,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Prepared")
+    }
+}
+
+/// What `prepare_readers` worked out for a scene, put where the render takes it.
+pub fn put_prepared(p: &Prepared) {
+    if let Ok(mut s) = PREPARED_READERS.lock() {
+        *s = Some(p.readers.clone());
+    }
+    if let Ok(mut s) = PREPARED_ONLOOKERS.lock() {
+        *s = Some(p.onlookers.clone());
+    }
 }
 
 impl Readers {
@@ -9034,11 +9113,9 @@ impl Onlookers {
         (outside, starts, feeds)
     }
 
-    fn prepare(scene: &Scene) {
+    fn prepare(scene: &Scene) -> PreparedOnlookers {
         let (outside, starts, feeds) = Self::work_out(scene);
-        if let Ok(mut p) = PREPARED_ONLOOKERS.lock() {
-            *p = Some((Self::scene_id(scene), outside, starts, feeds));
-        }
+        (Self::scene_id(scene), outside, starts, feeds)
     }
 
     /// For this round: what it found the round before is forgotten (the drawing may read other things now).

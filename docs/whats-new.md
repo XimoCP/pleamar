@@ -2,6 +2,19 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **A scene swapped back is not compiled again, and the logic hears when the new
+  one is on screen.** A reload whose files say what they said in a scene read
+  before in this run —a theme swapped and swapped back, a save undone— gives
+  that scene back as it was instead of compiling it (seconds for a big scene,
+  milliseconds now): the render keeps the last scenes it let go
+  (`PLEAMAR_SCENES_KEPT`, 2), each with what its reading took from the disk.
+  A reading the files changed under is not sent but read again, and a logic
+  changed with its scene waits for it however long it takes to compile. And
+  **`on("shown", …)`** is heard when the scene is on screen —put in place and
+  a frame painted with its texts and pictures laid out—: at start, and after
+  each reload, also by a logic started again with it. The log says how long:
+  `reload · the new scene on screen: … ms after its files changed`.
+
 - **Pleamar's own pilot light, and what it will not record.** While a scene
   captures —a camera, a monitor, a microphone—, pleamar draws a small pill in
   the top right corner of each of its surfaces, after everything the scene

@@ -6,6 +6,7 @@
 //! knowing what they mean, and `compiler` gives them meaning and checks the names.
 
 mod compiler;
+pub mod inputs;
 pub mod libs;
 pub mod rows;
 mod figure;
@@ -95,7 +96,7 @@ impl Reader {
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         let source = match self.unsaved.iter().find(|(r, _)| *r == canonical) {
             Some((_, t)) => t.clone(),
-            None => std::fs::read_to_string(path).map_err(|e| CompileError::at(0, 0, format!("cannot read {}: {e}", path.display())))?,
+            None => inputs::read_to_string(path).map_err(|e| CompileError::at(0, 0, format!("cannot read {}: {e}", path.display())))?,
         };
         self.files.push((path.to_owned(), source));
         let here = |mut f: CompileError| { f.line += k * PER_FILE; f };
@@ -320,7 +321,7 @@ impl Reader {
                 return Err(CompileError::at(b.line, b.col, "this library is missing its name: `library Name { … }`"));
             };
             let logic = target.with_extension("luau");
-            self.libraries.push(compiler::Library { file: number, name: library_name.clone(), logic: logic.is_file().then_some(logic) });
+            self.libraries.push(compiler::Library { file: number, name: library_name.clone(), logic: inputs::is_file(&logic).then_some(logic) });
             // `library Menu strict { … }`: its components only read what they ask for.
             match b.head.get(2).map(|f| &f.kind) {
                 None => {}
@@ -490,7 +491,7 @@ impl Reader {
             kept.push(tree::Entry::Node(tree::Node { head: vec![word, named], body: Some(own), line: n.line, col: n.col }));
         }
         let logic = target.with_extension("luau");
-        self.brought_scenes.push(compiler::BroughtScene { name: name.clone(), files, logic: logic.is_file().then_some(logic), absent: false, libs, lib_lets });
+        self.brought_scenes.push(compiler::BroughtScene { name: name.clone(), files, logic: inputs::is_file(&logic).then_some(logic), absent: false, libs, lib_lets });
         self.piece_entries.extend(kept);
         Ok(())
     }

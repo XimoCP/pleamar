@@ -854,7 +854,7 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     NAMED.with(|m| m.set((0, 0)));
     // Where the scene is: a live image's relative path starts there (C7).
     if let Some(d) = o.dirs.first() {
-        crate::text::set_scene_folder(d.clone());
+        super::inputs::scene_folder(d.clone());
     }
     o.find_pages(body, None);
     o.declare_measures_early(body);
@@ -876,11 +876,12 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     // Four passes: declarations; names and layers; drawing; rules.
     // (`PLEAMAR_TIMING=1` says how long each took.)
     let timing = std::env::var_os("PLEAMAR_TIMING").is_some();
-    let mut lap = crate::clock::now();
+    // The system's clock: a film's is virtual, and moves with the frames painted meanwhile.
+    let mut lap = std::time::Instant::now();
     let mut laps: Vec<(&str, f64)> = Vec::new();
     let mut note = |what: &'static str, laps: &mut Vec<(&str, f64)>| {
         if timing {
-            let now = crate::clock::now();
+            let now = std::time::Instant::now();
             laps.push((what, (now - lap).as_secs_f64() * 1000.0));
             lap = now;
         }
@@ -3787,7 +3788,7 @@ impl<'a> Compiler<'a> {
                         let dir = self.dirs.get(n.line / super::PER_FILE);
                         let path = match dir { Some(k) if written.is_relative() => k.join(written), _ => written };
                         // And by its name, for a live image that says it (a model's `image` field).
-                        crate::text::name_scene_picture(&name, std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
+                        super::inputs::scene_picture(&name, std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone()));
                         ImageSource::File(path)
                     } else if c.word("pixels") {
                         // The same, for pixel art: made bigger pixel by pixel.
@@ -3877,7 +3878,7 @@ impl<'a> Compiler<'a> {
                         Some(k) if written.is_relative() => k.join(written),
                         _ => written,
                     };
-                    let data = std::fs::read(&path).map_err(|e| CompileError::at(n.line, n.col, format!("that svg cannot be read: {e}")))?;
+                    let data = super::inputs::read(&path).map_err(|e| CompileError::at(n.line, n.col, format!("that svg cannot be read: {e}")))?;
                     let (fig, warnings) = super::figure::read(&data).map_err(|m| CompileError::at(n.line, n.col, m))?;
                     for a in warnings {
                         eprintln!("figure · {}: {a}", path.display());

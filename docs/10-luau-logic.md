@@ -22,6 +22,7 @@ on("paste:draft", function(p) … end)      -- a paste in that field: p.text (ni
 on("text:query", function(value) … end)   -- someone typed in the `query` field; `text.query` already holds it
 on("submit:query", function(value) … end) -- Enter in the field; held, it repeats: `key_down` "Return" comes once, before the first, and `held("Return")` is true at all of them
 on("focus", …)  on("blur", …)             -- the surface gains or loses the keyboard
+on("shown", …)                            -- the scene is on screen: at start, and after each reload. See «When the scene is on screen»
 on("drop:tray", function(data, mime) … end)  -- something was dropped from another application: text, or a list of `file://…`
 json.decode(text)  json.encode(t)  -- what a program prints (`run`'s output) as tables, and back
 focus("query")                            -- give the typing caret to a field; `focus()` takes it away
@@ -85,6 +86,32 @@ Then tell luau-lsp to load it, on the standard platform (not Roblox's):
 
 The same file checks a logic from a terminal:
 `luau-lsp analyze --platform standard --definitions=@pleamar=pleamar.d.luau marea.luau`.
+
+## When the scene is on screen
+
+**`on("shown", function() … end)`** is called when the scene this logic runs with is on
+screen: put in place and a frame of it painted with every text and picture laid out. It
+comes once when the scene starts, and once after each reload of the scene from its files
+(a save, a theme written into its folder), as soon as the new scene is the one painted —not
+when it is read, nor when it is put in place—. A reading with more rows of a big list
+(`docs/design-rows-made.md`) is the same scene: it does not say it again.
+
+It is what a logic that hides a change behind a veil waits for to lift it: write the new
+files, cover the window, and uncover it on `shown`.
+
+```lua
+on("shown", function()
+    fact.veil = false        -- the new look is there: uncover it
+end)
+```
+
+**A logic started again hears it too.** When a reload changes the logic as well (its `.luau`
+written with the scene), the scene is put in place first and the logic starts again after it
+(the logic waits for a scene being compiled, however long it takes). The new logic then hears
+`shown` once its scene is on screen: at its very start if the scene was already painted, or a
+moment later when it is. So it is heard once per scene, by whichever logic is running then,
+and a logic saved alone hears it as it starts. A window that paints nothing (hidden,
+minimised) is told after 3 seconds all the same.
 
 ## A logic that plays
 
