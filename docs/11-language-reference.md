@@ -473,8 +473,12 @@ none) and its `subtitle_name`, and `error` (why it could not be opened, or empty
 
 The sound is the clock: a picture is shown when what the mixer has played
 reaches it, so the two keep together. A video with no sound, or one whose sound
-is not being heard (no sound server, `sound.stop`), keeps time by the wall clock.
-Paused, its sound is let go and decoded again from there when it plays. Decoding is ffmpeg's, run as a program
+is not being heard (no sound server, `sound.stop`), keeps time by the wall clock;
+with no sound server a moment ago (30 s), its sound is not even decoded.
+Paused, its sound is let go and decoded again from there when it plays; paused,
+at its end or with no video, nothing of it runs. It plays files on this machine
+and nothing else: not a network address, a device or another program's output,
+nor what a playlist that is a file points to. Decoding is ffmpeg's, run as a program
 (`ffmpeg` and `ffprobe` on the `PATH`): without them `video.open` answers with
 `error` and nothing else changes. The card decodes it where it can —CUDA, then
 VA-API, each tried on one picture of the file, then the processor— and makes it

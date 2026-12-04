@@ -35,7 +35,7 @@ use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The largest size the pictures are decoded at when `open` is not told one:
@@ -63,6 +63,9 @@ const TELL_EVERY: Duration = Duration::from_millis(250);
 #[derive(Clone, Default)]
 struct Opened {
     path: String,
+    /// What ffmpeg is given to read: the file's own path, made absolute and real, as a file
+    /// (`file:…`), so nothing in its name is read as another of ffmpeg's ways in.
+    input: String,
     duration: f64,
     /// The pictures as decoded, and the video's own.
     width: u32,
@@ -126,6 +129,7 @@ fn choose(path: &str, w: u32, h: u32) -> Decoder {
         let (before, filter) = d.args(w, h, 30.0);
         let mut args: Vec<String> = vec!["-nostdin".into(), "-v".into(), "error".into()];
         args.extend(before);
+        args.extend(ONLY_FILES.iter().map(|x| x.to_string()));
         args.extend(["-i", path, "-map", "0:v:0", "-an", "-sn", "-frames:v", "1", "-vf", &filter, "-f", "null", "-"].iter().map(|x| x.to_string()));
         let Ok(mut child) = Command::new("ffmpeg").args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { break };
         let until = Instant::now() + Duration::from_secs(2);
@@ -212,8 +216,25 @@ struct Player {
 }
 
 static PLAYER: OnceLock<Mutex<Player>> = OnceLock::new();
-/// Bumped to wake the clock thread early: something was asked of it.
+/// Bumped to wake the clock thread early: something was asked of it, a picture came, an
+/// `open` found out what it is. The clock sleeps on `WOKEN` until then, or until a
+/// picture is due: paused, ended or with no video it does not wake at all (it woke 200
+/// times a second for nothing, and 20 with no video open).
 static POKED: AtomicU64 = AtomicU64::new(0);
+static WOKEN: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+
+fn poke() {
+    POKED.fetch_add(1, Ordering::Relaxed);
+    let _held = WOKEN.0.lock().unwrap();
+    WOKEN.1.notify_all();
+}
+
+/// The clock found no picture waiting and wants to be told when one comes: only then
+/// does the decoder poke it (a picture a frame would otherwise wake it twice).
+static WANTS_PICTURE: AtomicBool = AtomicBool::new(false);
+
+/// How many times the clock has gone round: what its tests count.
+static ROUNDS: AtomicU64 = AtomicU64::new(0);
 
 fn player() -> &'static Mutex<Player> {
     PLAYER.get_or_init(|| {
@@ -308,7 +329,7 @@ pub fn command(name: &str, args: &[SysValue]) -> Result<(), String> {
     }
     p.tell();
     drop(p);
-    POKED.fetch_add(1, Ordering::Relaxed);
+    poke();
     Ok(())
 }
 
@@ -406,7 +427,7 @@ impl Player {
             }
             p.tell();
             drop(p);
-            POKED.fetch_add(1, Ordering::Relaxed);
+            poke();
         });
     }
 
@@ -516,7 +537,10 @@ impl Player {
 fn clock() {
     let mut seen = 0;
     loop {
-        let mut sleep = Duration::from_millis(5);
+        ROUNDS.fetch_add(1, Ordering::Relaxed);
+        // How long it may sleep: until a picture is due, or until it is told to say
+        // where it is; `None`, until it is poked (nothing moves by itself).
+        let mut sleep: Option<Duration> = None;
         {
             let mut p = player().lock().unwrap();
             let poked = POKED.load(Ordering::Relaxed);
@@ -541,8 +565,13 @@ fn clock() {
             }
             if p.next.is_none() {
                 if let Some(r) = &p.run {
+                    // Said before looking, so a picture sent just after is not missed.
+                    WANTS_PICTURE.store(true, Ordering::Relaxed);
                     p.next = r.pictures.try_recv().ok();
                 }
+            }
+            if p.next.is_some() || p.run.is_none() {
+                WANTS_PICTURE.store(false, Ordering::Relaxed);
             }
             let due = match (p.now(), &p.next) {
                 (_, Some(_)) if p.fresh => true,
@@ -562,9 +591,17 @@ fn clock() {
                 // The first one names the picture; after it, only the source's frame changes.
                 changed |= p.shown == 1;
                 // A picture already late is not shown: the next one may be due too.
-                sleep = Duration::ZERO;
-            } else if let (Some(now), Some((t, _))) = (p.now(), &p.next) {
-                sleep = Duration::from_secs_f64((t - now).clamp(0.0, 0.02));
+                sleep = Some(Duration::ZERO);
+            } else if p.playing
+                && let (Some(now), Some((t, _))) = (p.now(), &p.next)
+            {
+                // With the sound as the clock, looked at again every 20 ms: it moves as the mixer takes it.
+                let most = if p.feed.is_some() { 0.02 } else { 1.0 };
+                sleep = Some(Duration::from_secs_f64((t - now).clamp(0.0, most)));
+            }
+            // Its sound, while it is the clock, is watched for the mixer letting it go.
+            if p.feed.is_some() {
+                sleep = Some(sleep.map_or(Duration::from_millis(100), |d| d.min(Duration::from_millis(100))));
             }
             // The end: every picture out and shown.
             let over = p.next.is_none() && p.run.as_ref().is_some_and(|r| r.pictures_done.load(Ordering::Relaxed));
@@ -591,23 +628,50 @@ fn clock() {
             if changed || (p.playing && p.told.is_none_or(|t| t.elapsed() >= TELL_EVERY)) {
                 p.tell();
             }
-            if p.opened.is_none() {
-                sleep = Duration::from_millis(50);
+            if p.playing && p.opened.is_some() {
+                let tell = p.told.map_or(Duration::ZERO, |t| TELL_EVERY.saturating_sub(t.elapsed()));
+                sleep = Some(sleep.map_or(tell, |d| d.min(tell)));
             }
         }
-        if !sleep.is_zero() {
-            std::thread::sleep(sleep);
+        // Asleep until it is due or poked: what is poked after the look above is not missed,
+        // as `POKED` is read again under the same lock the poke takes.
+        if sleep != Some(Duration::ZERO) {
+            let held = WOKEN.0.lock().unwrap();
+            if POKED.load(Ordering::Relaxed) == seen {
+                match sleep {
+                    Some(d) => drop(WOKEN.1.wait_timeout(held, d).unwrap()),
+                    None => drop(WOKEN.1.wait(held).unwrap()),
+                }
+            }
         }
     }
 }
 
-/// What ffprobe says of the file: how long it is, its size, its rate, and whether it has sound.
-fn probe(path: &str, max: (u32, u32)) -> Result<Opened, String> {
-    if !std::path::Path::new(path).is_file() {
+/// What ffmpeg and ffprobe may read the video from: files, and nothing else. Given any
+/// text, ffmpeg would read a network address, a device or another program's output as
+/// readily as a file, and a playlist or a list of files that is itself a file can point
+/// at those too; with this, a scene's `video.open` plays files on this machine, the same
+/// as an `image` reads them.
+const ONLY_FILES: [&str; 2] = ["-protocol_whitelist", "file"];
+
+/// A file to play, as ffmpeg is given it: it has to be a file that is there, and it is
+/// named by its absolute, real path, as a file (`file:/…`): `http://…`, `pipe:0` or a name
+/// that starts with `-` are not.
+fn input_of(path: &str) -> Result<String, String> {
+    let real = std::fs::canonicalize(path).map_err(|_| "there is no such file".to_string())?;
+    if !real.is_file() {
         return Err("there is no such file".into());
     }
+    Ok(format!("file:{}", real.display()))
+}
+
+/// What ffprobe says of the file: how long it is, its size, its rate, and whether it has sound.
+fn probe(path: &str, max: (u32, u32)) -> Result<Opened, String> {
+    let input = input_of(path)?;
     let out = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate:stream_tags=language,title", "-of", "json", path])
+        .args(["-v", "error"])
+        .args(ONLY_FILES)
+        .args(["-show_entries", "format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate:stream_tags=language,title", "-of", "json", &input])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -653,9 +717,9 @@ fn probe(path: &str, max: (u32, u32)) -> Result<Opened, String> {
     let k = (max.0 as f64 / source.0 as f64).min(max.1 as f64 / source.1 as f64).min(1.0);
     let even = |x: f64| ((x.round() as u32) & !1).max(2);
     let (width, height) = (even(source.0 as f64 * k), even(source.1 as f64 * k));
-    let decoder = choose(path, width, height);
+    let decoder = choose(&input, width, height);
     eprintln!("video  · {path}: {}×{} at {fps:.2} a second, decoded at {width}×{height} by {decoder:?}", source.0, source.1);
-    Ok(Opened { path: path.to_owned(), duration, width, height, source, fps, has_sound, decoder, audio, subtitles })
+    Ok(Opened { path: path.to_owned(), input, duration, width, height, source, fps, has_sound, decoder, audio, subtitles })
 }
 
 /// The live source its pictures are shown through (`stream:video`): each one
@@ -709,10 +773,19 @@ fn pictures(o: &Opened, from: f64, choice: Choice, tx: SyncSender<(f64, Vec<u8>)
         filter = format!("{filter},subtitles=filename={}:si={si},format=nv12", link.display());
         args.push("-copyts".into());
     }
-    args.extend(["-ss", &format!("{from:.3}"), "-i", &o.path, "-map", "0:v:0", "-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-"].iter().map(|s| s.to_string()));
+    args.extend(ONLY_FILES.iter().map(|x| x.to_string()));
+    args.extend(["-ss", &format!("{from:.3}"), "-i", &o.input, "-map", "0:v:0", "-an", "-sn", "-vf", &filter, "-f", "rawvideo", "-"].iter().map(|s| s.to_string()));
     let mut child = ffmpeg(&args)?;
     let mut out = child.stdout.take().ok_or("ffmpeg gave no output")?;
     let size = o.width as usize * o.height as usize * 3 / 2;
+    // A picture through a pipe of 64 KB is a read and a wait every 64 KB of it (six for one of
+    // 640 × 360): as big as a picture, up to what the system lets a pipe be (1 MB as it comes).
+    {
+        use std::os::fd::AsRawFd;
+        let want = size.min(1 << 20) as libc::c_int;
+        // SAFETY: a valid descriptor of ours; a refusal leaves the pipe as it was.
+        unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, want) };
+    }
     let fps = o.fps;
     std::thread::Builder::new()
         .name("video-pictures".into())
@@ -726,9 +799,14 @@ fn pictures(o: &Opened, from: f64, choice: Choice, tx: SyncSender<(f64, Vec<u8>)
                 if tx.send((from + k as f64 / fps, buf)).is_err() {
                     break;
                 }
+                // The clock may be waiting for it: the first after a seek, or one late.
+                if WANTS_PICTURE.swap(false, Ordering::Relaxed) {
+                    poke();
+                }
                 k += 1;
             }
             done.store(true, Ordering::Relaxed);
+            poke();
         })
         .map_err(|e| e.to_string())?;
     Ok(Arc::new(Mutex::new(child)))
@@ -739,7 +817,7 @@ fn pictures(o: &Opened, from: f64, choice: Choice, tx: SyncSender<(f64, Vec<u8>)
 fn sounds(o: &Opened, from: f64, choice: Choice, feed: Arc<Feed>, gain: Arc<AtomicU32>, stop: Arc<AtomicBool>) -> Result<Arc<Mutex<Child>>, String> {
     let rate = RATE.to_string();
     let track = format!("0:a:{}", choice.audio);
-    let mut args: Vec<String> = ["-nostdin", "-v", "error", "-ss", &format!("{from:.3}"), "-i", &o.path, "-map", &track, "-vn", "-sn", "-ac", "2", "-ar", &rate]
+    let mut args: Vec<String> = ["-nostdin", "-v", "error", ONLY_FILES[0], ONLY_FILES[1], "-ss", &format!("{from:.3}"), "-i", &o.input, "-map", &track, "-vn", "-sn", "-ac", "2", "-ar", &rate]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -828,6 +906,42 @@ mod tests {
         assert_eq!(fit((3840, 2160), (1920, 1080)), (1920, 1080));
         assert_eq!(fit((640, 360), (1920, 1080)), (640, 360));
         assert_eq!(fit((1080, 1920), (1920, 1080)), (608, 1080));
+    }
+
+    #[test]
+    fn only_a_file_that_is_there_is_played_and_as_a_file() {
+        let dir = std::env::temp_dir().join(format!("pleamar-video-input-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        let film = dir.join("film.mkv");
+        std::fs::write(&film, b"not really a film").unwrap();
+        let real = std::fs::canonicalize(&film).unwrap();
+        assert_eq!(input_of(film.to_str().unwrap()).unwrap(), format!("file:{}", real.display()));
+        // A roundabout path is the same file, named the plain way.
+        let roundabout = dir.join("in").join("..").join("film.mkv");
+        assert_eq!(input_of(roundabout.to_str().unwrap()).unwrap(), format!("file:{}", real.display()));
+        // Not a file on this machine: a network address, another program's output, a folder, nothing.
+        for no in ["http://example.com/a.mp4", "pipe:0", "-i", dir.join("in").to_str().unwrap(), "/nowhere/at/all.mp4"] {
+            assert!(input_of(no).is_err(), "{no}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// No video, a video paused, a video at its end: the clock is not woken by anything but
+    /// what is asked of it. It went round 200 times a second paused and at the end, and 20
+    /// with no video open at all.
+    #[test]
+    fn the_clock_sleeps_while_nothing_moves() {
+        let _ = player();
+        std::thread::sleep(Duration::from_millis(100));
+        let before = ROUNDS.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(500));
+        let idle = ROUNDS.load(Ordering::Relaxed) - before;
+        assert!(idle <= 1, "with no video it went round {idle} times in half a second");
+        // A command wakes it once (and it goes back to sleep).
+        command("video.pause", &[]).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let after = ROUNDS.load(Ordering::Relaxed) - before - idle;
+        assert!((1..=3).contains(&after), "a command: {after} rounds");
     }
 
     #[test]
