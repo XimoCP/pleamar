@@ -8306,10 +8306,12 @@ struct WheelLatch {
 /// begun with it at its end, goes to the list around it. `None` when none of
 /// them can move: then they all hear the wheel, as they always did, and stay.
 fn wheel_list(scene: &Scene, c: Ctx, inside: &[bool], wheel: f32, wheel_x: f32, latch: &mut Option<WheelLatch>, now: Instant) -> Option<usize> {
-    // How many lists it is inside: the innermost first.
+    // How many lists it is inside: the innermost first, and of lists side by side in depth the one
+    // drawn on top (zones go in the order they are drawn): a list under a panel that covers it
+    // is not the one the pointer is on.
     let depth = |k: usize| std::iter::successors(scene.zones[k].within, |l| scene.zones.get(l.0 as usize).and_then(|z| z.within)).take(scene.zones.len()).count();
     let mut lists: Vec<usize> = (0..scene.zones.len()).filter(|&k| inside.get(k).copied().unwrap_or(false) && scene.zones[k].scrolls.is_some()).collect();
-    lists.sort_by_key(|&k| std::cmp::Reverse(depth(k)));
+    lists.sort_by_key(|&k| (std::cmp::Reverse(depth(k)), std::cmp::Reverse(k)));
     let sideways = wheel_x.abs() > (wheel - wheel_x).abs();
     if lists.iter().any(|&k| scene.zones[k].sideways == sideways) {
         lists.retain(|&k| scene.zones[k].sideways == sideways);
