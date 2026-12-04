@@ -666,6 +666,8 @@ pub fn run(
     let mut drag: Option<(usize, (f32, f32), Instant)> = None;
     // Since the press, the pointer has gone `DRAG_SLOP` from it.
     let mut drag_far = false;
+    // The list with `view:` the wheel is turning, while it turns (`wheel_list`).
+    let mut wheel_latch: Option<WheelLatch> = None;
     // While dragging: when and how far (`drag.dx`, `drag.dy`) the pointer was at each frame it moved, the last
     // few of them. What a list that is let go goes on with (`fling_speed`). Empty, and not looked at, the rest of the time.
     let mut drag_trail: Vec<(Instant, f32, f32)> = Vec::new();
@@ -1194,7 +1196,7 @@ pub fn run(
                     // again with more rows (`language::rows`) has the places after those rows
                     // moved, and a saved one may have them moved too. Not found, it is let go.
                     {
-                        let held = drag.is_some() || handle_held.is_some() || carry_tried.is_some() || last_click.is_some() || (fresh.rows.grown && inside.contains(&true));
+                        let held = drag.is_some() || handle_held.is_some() || carry_tried.is_some() || last_click.is_some() || wheel_latch.is_some() || (fresh.rows.grown && inside.contains(&true));
                         let zone_named: std::collections::HashMap<&str, usize> =
                             if held { fresh.zones.iter().enumerate().rev().map(|(k, z)| (z.id, k)).collect() } else { Default::default() };
                         let zone_again = |k: usize| scene.zones.get(k).and_then(|z| zone_named.get(z.id).copied());
@@ -1202,6 +1204,7 @@ pub fn run(
                         handle_held = handle_held.and_then(zone_again);
                         carry_tried = carry_tried.and_then(zone_again);
                         last_click = last_click.and_then(|(k, t, p)| Some((zone_again(k)?, t, p)));
+                        wheel_latch = wheel_latch.and_then(|l| Some(WheelLatch { zone: zone_again(l.zone)?, ..l }));
                         // More rows made: what the pointer is over stays so (its hover does not
                         // go out and come in again).
                         let was_inside = std::mem::take(&mut inside);
@@ -4080,6 +4083,8 @@ pub fn run(
         let keys_here = |k: usize| !key_away.iter().any(|r| r.contains(&k));
         {
             let c = Ctx { props: &props, facts: &facts, seen: None };
+            // The wheel moves one list with `view:` of those under the pointer, not all of them.
+            let wheel_to = if wheel != 0.0 { wheel_list(&scene, c, &inside, wheel, wheel_x, &mut wheel_latch, now) } else { None };
             let mut acted: Vec<usize> = Vec::new();
             for &k in &looked_at {
                 let k = k as usize;
@@ -4107,7 +4112,7 @@ pub fn run(
                     Trigger::Double(z) => doubled == Some(z.0 as usize),
                     Trigger::PressWith(z, b) => pressed_with == Some((z.0 as usize, *b)),
                     Trigger::Release(z) => released == Some(z.0 as usize),
-                    Trigger::Wheel(z) => wheel != 0.0 && inside[z.0 as usize],
+                    Trigger::Wheel(z) => wheel != 0.0 && inside[z.0 as usize] && (wheel_to.is_none() || wheel_to == Some(z.0 as usize) || scroll_rule(&scene, r).is_none()),
                     // Like the wheel, for any zone under the fingers.
                     Trigger::Pinch(z) => pinch != 1.0 && inside[z.0 as usize],
                     // Dragging is not only for the topmost zone, like the wheel: it works
@@ -8274,6 +8279,63 @@ impl AwakeBehaviors {
 /// How far the pointer goes from where it was pressed before a drag reaches the
 /// zones underneath the one pressed: a click moves the mouse a pixel or two.
 const DRAG_SLOP: f32 = 4.0;
+
+/// How long the wheel may rest and still be the same turn of it: turned again
+/// sooner, it keeps going to the list it was moving (`wheel_list`). A flick's
+/// notches come a few tens of milliseconds apart; a hand that stops and turns
+/// again takes longer than this.
+const WHEEL_LATCH: Duration = Duration::from_millis(300);
+
+/// The list with `view:` the wheel is turning, and when it last turned for it.
+#[derive(Clone, Copy)]
+struct WheelLatch {
+    zone: usize,
+    at: Instant,
+    sideways: bool,
+}
+
+/// Which list with `view:` under the pointer the wheel moves this round, as a
+/// browser does: the innermost one that can still go that way. Before, every
+/// list under it moved, and the wheel over a card's own list in a chat moved
+/// the card's list and the whole chat at once. A row goes first for the wheel
+/// sideways and a column for the wheel up and down; a list takes the other
+/// only when no list around it goes that way (a row of pictures alone still
+/// scrolls with a plain wheel). The list that takes a turn keeps it until the
+/// wheel rests (`WHEEL_LATCH`), at its end or not: a flick that brings the
+/// inner list to its end does not run on into the chat, and the next turn,
+/// begun with it at its end, goes to the list around it. `None` when none of
+/// them can move: then they all hear the wheel, as they always did, and stay.
+fn wheel_list(scene: &Scene, c: Ctx, inside: &[bool], wheel: f32, wheel_x: f32, latch: &mut Option<WheelLatch>, now: Instant) -> Option<usize> {
+    // How many lists it is inside: the innermost first.
+    let depth = |k: usize| std::iter::successors(scene.zones[k].within, |l| scene.zones.get(l.0 as usize).and_then(|z| z.within)).take(scene.zones.len()).count();
+    let mut lists: Vec<usize> = (0..scene.zones.len()).filter(|&k| inside.get(k).copied().unwrap_or(false) && scene.zones[k].scrolls.is_some()).collect();
+    lists.sort_by_key(|&k| std::cmp::Reverse(depth(k)));
+    let sideways = wheel_x.abs() > (wheel - wheel_x).abs();
+    if lists.iter().any(|&k| scene.zones[k].sideways == sideways) {
+        lists.retain(|&k| scene.zones[k].sideways == sideways);
+    }
+    if let Some(l) = latch.as_mut().filter(|l| now.saturating_duration_since(l.at) < WHEEL_LATCH && l.sideways == sideways && lists.contains(&l.zone)) {
+        l.at = now;
+        return Some(l.zone);
+    }
+    // It can move if its rule would take it somewhere else than where it is.
+    let moves = |k: usize| scene.rules.iter().filter_map(|r| scroll_rule(scene, r)).any(|(z, t)| z == k && (t.to.eval(c) - c.props[t.prop.0 as usize].x).abs() > 0.5);
+    let chosen = lists.into_iter().find(|&k| moves(k));
+    *latch = chosen.map(|zone| WheelLatch { zone, at: now, sideways });
+    chosen
+}
+
+/// The rule the compiler gives a list with `view:` to scroll it with the wheel:
+/// its zone, and where it sends its scroll. Rules a scene writes itself for the
+/// wheel (`on scroll`) are not this one, and they fire as they always did.
+fn scroll_rule<'a>(scene: &Scene, r: &'a Rule) -> Option<(usize, &'a Transition)> {
+    let Trigger::Wheel(z) = r.when else { return None };
+    let p = scene.zones.get(z.0 as usize)?.scrolls?;
+    match r.effects.first() {
+        Some(Effect::Animate(t)) if t.prop == p => Some((z.0 as usize, t)),
+        _ => None,
+    }
+}
 
 /// How far back the speed of a drag is measured when it is let go. If the pointer has been still for most
 /// of this, the hand stopped before letting go, and the list does too.

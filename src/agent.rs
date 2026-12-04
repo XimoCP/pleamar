@@ -663,15 +663,23 @@ pub fn reach_point(scene: &Scene, c: Ctx, k: usize, sight: &Sight) -> Result<Opt
             .map(|(j, _)| j)
     };
     // The centre if it is its own; if not —a ring, a corner under a badge—
-    // any point of it that is.
-    let mut candidates = vec![centre];
+    // any point of it that is. Of the part of it in sight, inside a list: a list
+    // half out of its outer list was turned on its edge, which the outer one
+    // does not reach, and the wheel had nowhere to go on to.
+    let v = scene.visible_part(k, |j| scene.zones[j].bounds(c)).unwrap_or(b);
+    let mut candidates = vec![((v[0] + v[2]) * 0.5, (v[1] + v[3]) * 0.5)];
     for i in 1..6 {
         for j in 1..6 {
-            candidates.push((b[0] + (b[2] - b[0]) * i as f32 / 6.0, b[1] + (b[3] - b[1]) * j as f32 / 6.0));
+            candidates.push((v[0] + (v[2] - v[0]) * i as f32 / 6.0, v[1] + (v[3] - v[1]) * j as f32 / 6.0));
         }
     }
     // A list's zone is under its rows, and its wheel and its drag reach it all the same.
-    if let Some(p) = candidates.iter().find(|(x, y)| z.contains(c, *x, *y) && (z.scrolls.is_some() || top(*x, *y) == Some(k))) {
+    // Not over a list inside it, though, while there is room elsewhere: there the wheel
+    // goes to the inner list (`wheel_list` in the render), and `wheel chat -3` moved a card's list.
+    let holds = |j: usize| std::iter::successors(scene.zones[j].within, |l| scene.zones.get(l.0 as usize).and_then(|o| o.within)).take(scene.zones.len()).any(|l| l.0 as usize == k);
+    let inner_list = |x: f32, y: f32| scene.zones.iter().enumerate().any(|(j, o)| o.scrolls.is_some() && j != k && !(sight.gone)(o.at) && o.active.is_true(c) && o.contains(c, x, y) && holds(j));
+    let clear = candidates.iter().find(|(x, y)| z.scrolls.is_some() && z.contains(c, *x, *y) && !inner_list(*x, *y));
+    if let Some(p) = clear.or_else(|| candidates.iter().find(|(x, y)| z.contains(c, *x, *y) && (z.scrolls.is_some() || top(*x, *y) == Some(k)))) {
         return Ok(Some(*p));
     }
     let over = top(centre.0, centre.1).filter(|t| *t != k).map_or("something", |t| scene.zones[t].id);

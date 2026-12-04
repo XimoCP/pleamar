@@ -2259,6 +2259,8 @@ pub struct Zone {
     /// If it is the zone of a stack that scrolls (`view:`): the property
     /// that scrolls it.
     pub scrolls: Option<PropId>,
+    /// That stack is a row: it scrolls sideways, and the wheel sideways goes to it first.
+    pub sideways: bool,
     /// The zone of the stack with `view:` it scrolls inside: it can be out of sight.
     pub within: Option<ZoneId>,
     /// What else it says of itself when it is not derived (`role:`, `value:`,
@@ -3394,7 +3396,7 @@ impl Scene {
         self.zone_under(id, shape, active, vec![])
     }
     pub fn zone_under(&mut self, id: &'static str, shape: Shape, active: impl Into<Expr>, under: Vec<Transform>) -> ZoneId {
-        self.zones.push(Zone { id, shape, active: active.into(), cursor: Cursor::Normal, cursor_when: None, under, at: self.instrs.len(), zblock: None, carries: None, carry_icon: None, label: None, reach: Reach::Any, scrolls: None, within: None, told: None, handle: None, yields: None, line: 0 });
+        self.zones.push(Zone { id, shape, active: active.into(), cursor: Cursor::Normal, cursor_when: None, under, at: self.instrs.len(), zblock: None, carries: None, carry_icon: None, label: None, reach: Reach::Any, scrolls: None, sideways: false, within: None, told: None, handle: None, yields: None, line: 0 });
         ZoneId(last_id(self.zones.len()))
     }
     /// Claims go from more to less priority; the last one should be

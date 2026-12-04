@@ -10104,6 +10104,7 @@ impl<'a> Compiler<'a> {
         for (name, prop, until, step, spring, grab, pinned, inertia) in std::mem::take(&mut self.scrolls) {
             let Some(zone) = self.zones.get(&name).copied() else { continue };
             self.e.zones[zone.0 as usize].scrolls = Some(prop);
+            self.e.zones[zone.0 as usize].sideways = self.row_scrolls.contains(&name);
             // `stick: end`: whether it is at its end (two pixels' leeway), said by the
             // wheel and the drag that move it; and while it is, it follows the end.
             let at_end = |to: &Expr| to.clone().gt(until.clone() - Expr::K(2.0));
