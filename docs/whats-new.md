@@ -2,6 +2,15 @@
 
 The highlights of each line of releases; every release, with what changed, is in [Releases](https://github.com/k4ditano/pleamar/releases).
 
+- **The wheel goes to one list: the one the pointer is on.** Of lists with
+  `view:` inside each other, the innermost that can still move takes the
+  wheel, for each axis on its own; the outer one takes it only once the inner
+  is at its end and the wheel has paused (300 ms), so a list inside a card
+  scrolls without dragging the page under it. Of lists side by side in depth,
+  the one drawn on top takes it: a list under a panel that covers it no longer
+  scrolls instead of the one on the panel. A scene's own `on scroll` rules
+  fire as they always did.
+
 - **A scene swapped back is not compiled again, and the logic hears when the new
   one is on screen.** A reload whose files say what they said in a scene read
   before in this run —a theme swapped and swapped back, a save undone— gives
