@@ -480,7 +480,9 @@ impl Player {
         // The sound only while it plays: paused, it is decoded again from where
         // it is when it plays again. Until the first of it comes the mixer
         // sounds nothing and counts nothing, so the clock waits for it.
-        if o.has_sound && self.playing {
+        // With no sound server a moment ago, not even tried: nothing would hear it, and its
+        // decoder was started again at every seek, every play and every lap of a loop.
+        if o.has_sound && self.playing && !sound::server_missing() {
             let (id, feed) = sound::feed(RATE, SOUND_AHEAD, How::default());
             match sounds(&o, from, choice, feed.clone(), self.gain.clone(), stop.clone()) {
                 Ok(c) => {
@@ -531,7 +533,7 @@ fn clock() {
                         false
                     }
                 };
-                if (f.closed() && f.queued() == 0) || unheard {
+                if (f.closed() && f.queued() == 0) || f.gone() || unheard {
                     let at = p.now();
                     p.stop_sound();
                     p.started = at.map(|t| (Instant::now(), t));

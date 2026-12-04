@@ -101,6 +101,9 @@ pub struct Feed {
     played: std::sync::atomic::AtomicU64,
     /// Nothing more is coming (`close`), or it was stopped: it ends once what it holds has sounded.
     closed: std::sync::atomic::AtomicBool,
+    /// The mixer let it go (stopped, put out for a newer one, no sound server): what it holds
+    /// will never sound, and whoever keeps time by it stops at once instead of waiting.
+    gone: std::sync::atomic::AtomicBool,
 }
 
 impl Feed {
@@ -131,6 +134,11 @@ impl Feed {
     /// Whether it is closed, or was stopped (`sound::stop`): the one feeding it can stop too.
     pub fn closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the mixer let it go without sounding what it holds (see `gone`).
+    pub fn gone(&self) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Copies the first `frames` it holds (or as many as there are) after what `into` has.
@@ -234,6 +242,7 @@ pub fn feed(rate: u32, seconds: f32, how: How) -> (u32, Arc<Feed>) {
         room: (seconds.clamp(0.05, 60.0) * rate as f32) as usize,
         played: Default::default(),
         closed: Default::default(),
+        gone: Default::default(),
     });
     let id = with_mixer(|m| {
         m.next += 1;
@@ -403,7 +412,9 @@ fn run(orders: Receiver<Order>) {
             if !std::mem::replace(&mut failed, true) {
                 eprintln!("sound  · {e}: nothing will be heard");
             }
-            voices.clear();
+            *MISSING_SINCE.lock().unwrap() = Some(Instant::now());
+            // Each told it will not sound: a video keeps time by the wall clock at once.
+            voices.drain(..).for_each(end);
         }
     }
 }
@@ -441,7 +452,24 @@ fn take(voices: &mut Vec<Voice>, loud: &mut f32, o: Order) {
 fn end(v: Voice) {
     if let Source::Feed(f) = &v.source {
         f.close();
+        f.gone.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+}
+
+/// When the sound server was last not there (or would not take a stream): a sound that
+/// arrives as it plays (a video's) is not started again until a while after, as nothing
+/// would hear it. A jump's or a coin's still asks each time: it costs one failed connect.
+static MISSING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long a missing sound server is taken as still missing.
+const MISSING_FOR: Duration = Duration::from_secs(30);
+
+/// Whether there was no sound server a moment ago (see `MISSING_SINCE`).
+pub fn server_missing() -> bool {
+    missing_at(*MISSING_SINCE.lock().unwrap(), Instant::now())
+}
+
+fn missing_at(since: Option<Instant>, now: Instant) -> bool {
+    since.is_some_and(|t| now.saturating_duration_since(t) < MISSING_FOR)
 }
 
 /// Fills `out` (bytes: left and right, 16 bits each) with what is sounding.
@@ -551,6 +579,7 @@ fn stream(orders: &Receiver<Order>, voices: &mut Vec<Voice>, loud: &mut f32) -> 
     };
     protocol::write_command_message(sock.get_mut(), 2, &Command::CreatePlaybackStream(params), version).map_err(said)?;
     let (_, info) = protocol::read_reply_message::<protocol::CreatePlaybackStreamReply>(&mut sock, version).map_err(said)?;
+    *MISSING_SINCE.lock().unwrap() = None;
 
     let mut buffer: Vec<u8> = Vec::new();
     let mut quiet_since: Option<Instant> = None;
@@ -635,7 +664,10 @@ fn stream(orders: &Receiver<Order>, voices: &mut Vec<Voice>, loud: &mut f32) -> 
         *loud = m.1;
     };
     let out = match made {
-        Ok(s) => s,
+        Ok(s) => {
+            *MISSING_SINCE.lock().unwrap() = None;
+            s
+        }
         Err(e) => {
             give_back(voices, loud);
             return Err(e.to_string());
@@ -716,6 +748,25 @@ mod tests {
     }
 
     #[test]
+    fn a_feed_the_mixer_lets_go_is_gone_and_a_missing_server_is_remembered_a_while() {
+        // Let go (stopped, put out for a newer one, no sound server): closed, and gone at once,
+        // so a video's clock does not wait a second of nothing to find out.
+        let (_, f) = feed(48_000, 0.3, How::default());
+        assert!(!f.gone() && !f.closed());
+        end(Voice { id: 1, at: 0.0, step: 1.0, left: 1.0, right: 1.0, repeats: false, wait: 0, source: Source::Feed(f.clone()) });
+        assert!(f.gone() && f.closed());
+        // Closed by whoever feeds it (its end): not gone, what it holds still sounds.
+        let (_, g) = feed(48_000, 0.3, How::default());
+        g.close();
+        assert!(g.closed() && !g.gone());
+        // A missing server is taken as missing for a while, then asked for again.
+        let now = Instant::now();
+        assert!(!missing_at(None, now));
+        assert!(missing_at(Some(now), now + Duration::from_secs(5)));
+        assert!(!missing_at(Some(now), now + MISSING_FOR));
+    }
+
+    #[test]
     fn a_tone_lasts_what_it_says_and_ends_in_silence() {
         let c = synth(&Tone { wave: Wave::Square, from: 440.0, to: 880.0, seconds: 0.1, attack: 0.005, release: 0.03, duty: 0.5 });
         assert_eq!(c.samples.len(), 4800 * 2);
@@ -769,7 +820,7 @@ mod tests {
     }
 
     fn fed(rate: u32, seconds: f32) -> Arc<Feed> {
-        Arc::new(Feed { rate, ring: Mutex::new(Default::default()), room: (seconds * rate as f32) as usize, played: Default::default(), closed: Default::default() })
+        Arc::new(Feed { rate, ring: Mutex::new(Default::default()), room: (seconds * rate as f32) as usize, played: Default::default(), closed: Default::default(), gone: Default::default() })
     }
 
     #[test]
