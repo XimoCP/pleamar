@@ -1316,6 +1316,12 @@ pub fn run(
                     window_instrs = None;
                     draw.hidden.clear();
                     draw.new_scene();
+                    // The list made from the scene that was is not this one's: a saved part whose
+                    // facts, properties, texts and pages asleep are the same as before (a colour or
+                    // a place written again, in an `include` or in the scene) kept showing the old
+                    // drawing until something it read changed (`same_scene` compares those, not
+                    // the instructions).
+                    compose_memo = None;
                     zone_memo = ZoneMemo::default();
                     // A walking of the scene that was is over: its zones and its element are
                     // numbers of that scene. Its rows, which a fact carries over by its name, go
