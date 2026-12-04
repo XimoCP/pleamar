@@ -12,7 +12,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libfontconfig1-dev libpam0g-dev pkg-config fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
-      - run: cargo test --locked --example allocation-profile
-      - run: cargo build --locked --example allocation-profile
+      # The heap counter brings its own allocator, which cannot sit beside mimalloc (a default feature): see Cargo.toml.
+      - run: cargo test --locked --no-default-features --features luau,accessibility,heap-count --example allocation-profile
+      - run: cargo build --locked --no-default-features --features luau,accessibility,heap-count --example allocation-profile
       - run: python3 scripts/test-compile-memory.py --profiler target/debug/examples/allocation-profile
       - run: sh run-tests.sh
