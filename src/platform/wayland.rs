@@ -1284,6 +1284,27 @@ struct Placed {
     backdrop: Option<Arc<BackdropTarget>>,
 }
 
+/// Surfaces that left the scene (their monitor went, or they left it, or the window was closed)
+/// while the render may still be presenting on them: kept, layer and all, until the render has
+/// let go of each (`sheet_released`), as a lock face is. Destroyed at once, the layer went before
+/// the render heard: a frame it committed in between reached the compositor on a surface whose
+/// layer was gone, reset to no size and no edges, and pleamar-wm threw the scene out
+/// ("width 0 requested without setting left and right anchors", pleamar#184).
+static RETIRING: Mutex<Vec<(Placed, Connection)>> = Mutex::new(Vec::new());
+
+/// Takes out of `placed` the surfaces `gone` says, to be destroyed once the render has let go of
+/// them. One the render was never given (not configured yet) is destroyed here: nothing paints on it.
+fn retire(placed: &mut Vec<Placed>, connection: &Connection, gone: impl Fn(&Placed) -> bool) {
+    let (going, staying): (Vec<Placed>, Vec<Placed>) = std::mem::take(placed).into_iter().partition(|p| gone(p));
+    *placed = staying;
+    let mut retiring = RETIRING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for p in going {
+        if p.pending.is_none() {
+            retiring.push((p, connection.clone()));
+        }
+    }
+}
+
 struct State {
     registry: RegistryState,
     seats: SeatState,
@@ -1727,7 +1748,7 @@ impl State {
                 c.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(_, layer, _, _, _)| layer.wl_surface() != p.role.wl());
             }
         }
-        self.placed.retain(|p| !moved(p, wanted));
+        retire(&mut self.placed, &self.connection, |p| moved(p, wanted));
     }
 
     /// Every monitor gets again what its number gives it: when one comes or goes the others' numbers change, and the compositor need not say
@@ -1763,7 +1784,7 @@ impl State {
                     c.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(_, layer, _, _, _)| layer.wl_surface() != p.role.wl());
                 }
             }
-            self.placed.retain(|p| !leaves(p));
+            retire(&mut self.placed, &self.connection, leaves);
             let here: Vec<String> = self.outputs.outputs().filter_map(|o| self.outputs.info(&o).and_then(|i| i.name)).collect();
             let away: Vec<&String> = names.iter().filter(|n| !here.contains(n)).collect();
             let said = if names.is_empty() { "no monitor".to_owned() } else { screen.clone() };
@@ -1792,7 +1813,7 @@ impl State {
                 c.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(_, layer, _, _, _)| layer.wl_surface() != p.role.wl());
             }
         }
-        self.placed.retain(|p| &p.output != output);
+        retire(&mut self.placed, &self.connection, |p| &p.output == output);
     }
 }
 
@@ -2182,6 +2203,16 @@ fn lock_face_for_gone_monitor(output: &wl_output::WlOutput) -> Vec<u32> {
 /// The render has let go of surface `id`: if it was the face of a monitor that
 /// went while locked, it can be destroyed now.
 pub fn sheet_released(id: u32) {
+    let gone: Vec<(Placed, Connection)> = {
+        let mut retiring = RETIRING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (gone, kept) = std::mem::take(&mut *retiring).into_iter().partition(|(p, _)| p.id == id);
+        *retiring = kept;
+        gone
+    };
+    for (p, connection) in gone {
+        drop(p);
+        let _ = connection.flush();
+    }
     let Some(c) = LOCKS.get() else { return };
     let mut engaged = c.engaged.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(e) = engaged.as_mut() else { return };
@@ -2796,7 +2827,7 @@ impl State {
             let _ = self.to_render.send(ToRender::SheetGone(p.id));
         }
         forget_parent(wl);
-        self.placed.retain(|p| p.role.wl() != wl);
+        retire(&mut self.placed, &self.connection, |p| p.role.wl() == wl);
         if let Some(c) = MOVABLE_LAYERS.get() {
             c.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|(_, layer, _, _, _)| layer.wl_surface() != wl);
         }
