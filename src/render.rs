@@ -2509,7 +2509,14 @@ pub fn run(
                         acting = Some(a);
                         hint_reply = Some(rx);
                     }
-                    Err((_, m)) => eprintln!("hints · {}", m.trim()),
+                    Err((_, m)) => {
+                        eprintln!("hints · {}", m.trim());
+                        // A press to hold that could not start never ends: the walking it kept on
+                        // (taking every key, Escape too) ends here, and its keyboard goes back.
+                        if hint_hold.take().is_some() {
+                            walking.stop();
+                        }
+                    }
                 }
             }
             if acting.is_none()
