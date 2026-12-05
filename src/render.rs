@@ -574,6 +574,9 @@ pub fn run(
     let mut hint_pick_key: Option<(String, u32)> = None;
     let mut hint_pick_holds = false;
     let mut hint_hold: Option<(String, u32)> = None;
+    // The chord key was let go: remembered until its press ends, because a tap and the press
+    // need not fall in the same frame.
+    let mut hint_let_go = false;
     // The surface of the copy being walked, which the keyboard it borrowed goes to, and since
     // when the keyboard has been away from it (a walking with no keys cannot be ended).
     let mut hint_surface: Option<usize> = None;
@@ -1330,6 +1333,7 @@ pub fn run(
                     hint_pick_key = None;
                     hint_pick_holds = false;
                     hint_hold = None;
+                    hint_let_go = false;
                     hint_wanted = None;
                     for h in 0..scene.hints.len() {
                         crate::hint::unpublish(&scene, h, &mut facts);
@@ -2428,6 +2432,14 @@ pub fn run(
             // The same look, for what a person asks through their reader.
             let person_sight = crate::agent::Sight { person: true, shown: sight.shown.clone(), ..sight };
             let now = crate::clock::now();
+            // A key let go while its press waits to be made, or while it is down, is remembered
+            // until the press ends: a tap must still be a tap, and the release and the press
+            // need not fall in the same frame.
+            if let Some((n, c)) = hint_hold.clone().or_else(|| hint_pick_key.clone())
+                && key_releases.iter().any(|(rn, rc)| if *rc != 0 && c != 0 { *rc == c } else { *rn == n })
+            {
+                hint_let_go = true;
+            }
             if acting.is_none()
                 && let Some(k) = hint_pick.take()
             {
@@ -2435,15 +2447,17 @@ pub fn run(
                 let name = scene.zones.get(k).map(|z| z.id.split("#screen").next().unwrap_or(z.id).to_owned()).unwrap_or_default();
                 // A zone with an `on hold` is held for as long as the letter is: it is while
                 // it stays down. Let go before, and the press is a tap, as a quick click is.
-                let released = hint_pick_key.as_ref().is_some_and(|(n, c)| key_releases.iter().any(|(rn, rc)| if *rc != 0 && *c != 0 { rc == c } else { rn == n }));
-                let hold = hint_pick_holds && !released;
+                let hold = hint_pick_holds && !hint_let_go;
                 let act = if hold { crate::agent::Act::Hold { name } } else { crate::agent::Act::Press { name, button: 0, count: 1 } };
                 hint_hold = if hold { hint_pick_key.clone() } else { None };
                 hint_pick_key = None;
                 hint_pick_holds = false;
-                if !hold && walking.on() {
-                    // It was a tap: the walking ends now, as it always did on a chord.
-                    walking.stop();
+                if !hold {
+                    hint_let_go = false;
+                    if walking.on() {
+                        // It was a tap: the walking ends now, as it always did on a chord.
+                        walking.stop();
+                    }
                 }
                 // A chord is a person's key: what is kept from agents (`agent: no`, a surface
                 // hidden from them) is theirs to press, and no agent's cursor goes there first.
@@ -2453,7 +2467,16 @@ pub fn run(
                         acting = Some(a);
                         hint_reply = Some(rx);
                     }
-                    Err((_, m)) => eprintln!("hints · {}", m.trim()),
+                    Err((_, m)) => {
+                        // The press could not be made (covered, out of sight, gone): the
+                        // walking ends with it, and the keyboard it borrowed goes back.
+                        hint_hold = None;
+                        hint_pick_key = None;
+                        hint_pick_holds = false;
+                        hint_let_go = false;
+                        walking.stop();
+                        eprintln!("hints · {}", m.trim())
+                    }
                 }
             }
             if acting.is_none()
@@ -2479,9 +2502,7 @@ pub fn run(
                 // The letter let go before its `on hold` fires: the press ends here, as a
                 // hand's would. Only once it is down —the wait is what holds it—, so a key
                 // let go on the way to the zone does not turn the press into a stray click.
-                if let Some((n, c)) = &hint_hold
-                    && key_releases.iter().any(|(rn, rc)| if *rc != 0 && *c != 0 { rc == c } else { rn == n })
-                {
+                if hint_hold.is_some() && hint_let_go {
                     match a.steps.front_mut() {
                         Some(Step::Wait(until)) => *until = now,
                         Some(Step::Pause(d)) => *d = Duration::ZERO,
@@ -2593,7 +2614,12 @@ pub fn run(
                                 // The press a chord started is over: the walking ends with it,
                                 // and the keyboard it borrowed goes back.
                                 if hint_hold.take().is_some() {
-                                    walking.stop();
+                                    hint_let_go = false;
+                                    // Unless another walking started meanwhile: this press is
+                                    // over, but that one is not its to end.
+                                    if walking.picked() {
+                                        walking.stop();
+                                    }
                                 }
                             }
                             a.steps.pop_front();
@@ -2638,6 +2664,7 @@ pub fn run(
             if failed.is_some() && (hint_hold.take().is_some() || hint_pick_holds) {
                 hint_pick_holds = false;
                 hint_pick_key = None;
+                hint_let_go = false;
                 walking.stop();
             }
             if let Some(m) = failed
@@ -2813,9 +2840,12 @@ pub fn run(
                     crate::hint::Answer::Pick(k) => {
                         hint_pick = Some(k);
                         hint_pick_key = Some((name.clone(), code));
+                        // A key let go in the frame it picked —a quick chord, as a click is
+                        // one— is a tap: not a press to hold, whatever the zone does on hold.
+                        hint_let_go = key_releases.iter().any(|(rn, rc)| if *rc != 0 && code != 0 { *rc == code } else { *rn == name });
                         // A zone that only acts when held: the walking stays on until that
                         // press is over, so the key let go is heard and the keyboard kept.
-                        hint_pick_holds = scene.rules.iter().any(|r| matches!(&r.when, crate::scene::Trigger::Hold { zone, .. } if zone.0 as usize == k));
+                        hint_pick_holds = !hint_let_go && scene.rules.iter().any(|r| matches!(&r.when, crate::scene::Trigger::Hold { zone, .. } if zone.0 as usize == k));
                         if !hint_pick_holds {
                             walking.stop();
                         }
@@ -3813,7 +3843,7 @@ pub fn run(
                 let limit = scene.hints.get(h).and_then(|x| x.model.as_ref()).map_or(16, |m| m.rows.len());
                 let shown: Vec<[f32; 4]> = sheets.iter().filter(|s| s.open).map(|s| s.view.bounds()).collect();
                 let cut = crate::gpu::clip_rects(&scene, Ctx { props: &props, facts: &facts, seen: None });
-                if walking.start(&scene, h, &zone_memo.live, &zone_memo.bounds, &cut, &shown, limit) > 0 {
+                if !walking.picked() && walking.start(&scene, h, &zone_memo.live, &zone_memo.bounds, &cut, &shown, limit) > 0 {
                     crate::hint::publish(&scene, h, &walking, &mut texts, &mut facts);
                     eprintln!("hints · walked again (what it offered settled)");
                 }
