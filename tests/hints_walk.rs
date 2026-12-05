@@ -185,3 +185,31 @@ fn a_chord_kept_down_holds_the_zone_and_a_tap_taps_it() {
     assert_eq!(last[1], 1.0, "the click on the plain zone acted once");
     assert!(frames.iter().any(|f| f[2] == 1.0), "the zone was pressed while the letter was kept: {frames:?}");
 }
+
+#[test]
+#[ignore = "films with a graphics card (a minute in debug on a software one); run with --ignored"]
+fn a_quick_chord_on_a_zone_that_acts_when_held_is_still_a_tap() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // The chord goes down and up in the same frame, as a click does: it is a tap, so the
+    // 700 ms hold of the zone must not fire.
+    let (frames, said) = film_for("hints-hold.plm", "holds,taps,holding", "emit:walk@200 key:a@1000", "3");
+    assert_eq!(frames.last().unwrap()[0], 0.0, "a quick chord fired the hold: {frames:?}");
+    assert!(!said.contains("held confirm"), "{said}");
+}
+
+#[test]
+#[ignore = "films with a graphics card (a minute in debug on a software one); run with --ignored"]
+fn a_pick_that_cannot_be_pressed_ends_the_walking() {
+    if !has_card() {
+        eprintln!("no graphics card: not filmed");
+        return;
+    }
+    // `under` is covered by `over`: the press cannot be made, so the walking ends with it —
+    // Escape has nothing left to end, and the borrowed keyboard goes back.
+    let (frames, said) = film_for("hints-covered.plm", "walk.count,holds", "emit:walk@200 key:a@1000 key:Escape@2000", "4");
+    assert!(said.contains("is covered by"), "{said}");
+    assert_eq!(frames.last().unwrap()[0], 0.0, "the walking did not end when the press could not be made: {frames:?}");
+}

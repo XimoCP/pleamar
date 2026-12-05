@@ -178,8 +178,8 @@ impl Walking {
         if mods.ctrl || mods.alt || mods.logo {
             return Answer::Pass;
         }
-        // A zone was picked and its press is the render's to finish: keys go on as they
-        // would with the walking off, and the walking ends when that press is over.
+        // A zone was picked and its press is the render's to finish: no other key is a chord
+        // meanwhile, and the walking ends when that press is over.
         if self.picked {
             return Answer::Taken;
         }
@@ -294,6 +294,12 @@ impl Walking {
 
     fn touch(&mut self) {
         self.until = Some(Instant::now() + self.wait);
+    }
+
+    /// Whether a zone was picked and its press is being finished: the walking takes no more
+    /// keys and must not be walked again until it is over.
+    pub fn picked(&self) -> bool {
+        self.picked
     }
 
     /// The element that has just stopped, once.
