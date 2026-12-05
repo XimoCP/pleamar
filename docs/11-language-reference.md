@@ -2062,8 +2062,10 @@ a group —the scene's own body is one— and offers **every zone of that group*
 chord: a `hints` at the scene's level walks everything, one inside a panel walks
 that panel. While it is on, the keys are the walking's: a chord presses its zone
 as a hand would —the pointer goes, presses, lets go, the same path a `press`
-takes—, Escape ends it, Backspace takes a letter back, and a key that starts no
-chord starts again from nothing instead of ending. Its name is a **signal of its
+takes—, and a chord kept down keeps the press down, so a zone that acts on an
+`on hold` fires once the letter has been held that long, and letting go before
+it is a tap as a quick click is; Escape ends it, Backspace takes a letter back,
+and a key that starts no chord starts again from nothing instead of ending. Its name is a **signal of its
 own**: `emit walk` turns it on, and again turns it off, from a rule, from the
 logic or from outside with `--say`.
 

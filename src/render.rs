@@ -568,6 +568,12 @@ pub fn run(
     let mut hint_moved = false;
     let mut hint_pick: Option<usize> = None;
     let mut hint_reply: Option<std::sync::mpsc::Receiver<String>> = None;
+    // The key that picked a zone, and whether its press is one to hold: a chord is a hand's
+    // press, so keeping the letter down holds the zone —its `on hold` fires— and letting go
+    // lets go. `hint_hold` says which press a key let go ends.
+    let mut hint_pick_key: Option<(String, u32)> = None;
+    let mut hint_pick_holds = false;
+    let mut hint_hold: Option<(String, u32)> = None;
     // The surface of the copy being walked, which the keyboard it borrowed goes to, and since
     // when the keyboard has been away from it (a walking with no keys cannot be ended).
     let mut hint_surface: Option<usize> = None;
@@ -1321,6 +1327,9 @@ pub fn run(
                     hint_seen.clear();
                     hint_moved = false;
                     hint_pick = None;
+                    hint_pick_key = None;
+                    hint_pick_holds = false;
+                    hint_hold = None;
                     hint_wanted = None;
                     for h in 0..scene.hints.len() {
                         crate::hint::unpublish(&scene, h, &mut facts);
@@ -2424,7 +2433,18 @@ pub fn run(
             {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let name = scene.zones.get(k).map(|z| z.id.split("#screen").next().unwrap_or(z.id).to_owned()).unwrap_or_default();
-                let act = crate::agent::Act::Press { name, button: 0, count: 1 };
+                // A zone with an `on hold` is held for as long as the letter is: it is while
+                // it stays down. Let go before, and the press is a tap, as a quick click is.
+                let released = hint_pick_key.as_ref().is_some_and(|(n, c)| key_releases.iter().any(|(rn, rc)| if *rc != 0 && *c != 0 { rc == c } else { rn == n }));
+                let hold = hint_pick_holds && !released;
+                let act = if hold { crate::agent::Act::Hold { name } } else { crate::agent::Act::Press { name, button: 0, count: 1 } };
+                hint_hold = if hold { hint_pick_key.clone() } else { None };
+                hint_pick_key = None;
+                hint_pick_holds = false;
+                if !hold && walking.on() {
+                    // It was a tap: the walking ends now, as it always did on a chord.
+                    walking.stop();
+                }
                 // A chord is a person's key: what is kept from agents (`agent: no`, a surface
                 // hidden from them) is theirs to press, and no agent's cursor goes there first.
                 match Acting::plan(&scene, c, &person_sight, act, tx, &texts, open_surfaces(&scene, &sheets), Some(k)) {
@@ -2456,6 +2476,18 @@ pub fn run(
             }
             let mut failed = None;
             if let Some(a) = &mut acting {
+                // The letter let go before its `on hold` fires: the press ends here, as a
+                // hand's would. Only once it is down —the wait is what holds it—, so a key
+                // let go on the way to the zone does not turn the press into a stray click.
+                if let Some((n, c)) = &hint_hold
+                    && key_releases.iter().any(|(rn, rc)| if *rc != 0 && *c != 0 { rc == c } else { rn == n })
+                {
+                    match a.steps.front_mut() {
+                        Some(Step::Wait(until)) => *until = now,
+                        Some(Step::Pause(d)) => *d = Duration::ZERO,
+                        _ => {}
+                    }
+                }
                 // One step a frame, as a hand: in, down, up, out. A wait lets frames go by.
                 while let Some(step) = a.steps.front().cloned() {
                     match step {
@@ -2558,6 +2590,11 @@ pub fn run(
                             buttons.push((b, false));
                             if b == 0 {
                                 finger_down = false;
+                                // The press a chord started is over: the walking ends with it,
+                                // and the keyboard it borrowed goes back.
+                                if hint_hold.take().is_some() {
+                                    walking.stop();
+                                }
                             }
                             a.steps.pop_front();
                             break;
@@ -2597,6 +2634,11 @@ pub fn run(
                 if let Some(p) = a.hand {
                     pointer = Some(p);
                 }
+            }
+            if failed.is_some() && (hint_hold.take().is_some() || hint_pick_holds) {
+                hint_pick_holds = false;
+                hint_pick_key = None;
+                walking.stop();
             }
             if let Some(m) = failed
                 && let Some(a) = acting.take()
@@ -2770,6 +2812,13 @@ pub fn run(
                     crate::hint::Answer::Cancel => continue,
                     crate::hint::Answer::Pick(k) => {
                         hint_pick = Some(k);
+                        hint_pick_key = Some((name.clone(), code));
+                        // A zone that only acts when held: the walking stays on until that
+                        // press is over, so the key let go is heard and the keyboard kept.
+                        hint_pick_holds = scene.rules.iter().any(|r| matches!(&r.when, crate::scene::Trigger::Hold { zone, .. } if zone.0 as usize == k));
+                        if !hint_pick_holds {
+                            walking.stop();
+                        }
                         continue;
                     }
                 }
