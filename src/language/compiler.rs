@@ -18,6 +18,32 @@ type HashMap<K, V> = std::collections::HashMap<K, V, Fx>;
 type HashSet<K> = std::collections::HashSet<K, Fx>;
 type Fx = std::hash::BuildHasherDefault<FxHasher>;
 
+/// Measuring only (`PLEAMAR_PROFILE=1`): what pass 2 spends in each kind of statement. This is the branch's bench,
+/// not a change to take: it costs an `Instant` pair per statement and a global lock on the way out.
+static PROF: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u128, u64)>>> = std::sync::OnceLock::new();
+
+fn prof_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PLEAMAR_PROFILE").is_some())
+}
+
+thread_local! {
+    /// The time already counted for the statements inside this one: a statement's own cost is what is left of it.
+    static PROF_CHILD: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+}
+
+fn prof_add(construct: String, ns: u128) {
+    let m = PROF.get_or_init(Default::default);
+    let mut m = m.lock().unwrap();
+    let e = m.entry(construct).or_insert((0, 0));
+    e.0 += ns;
+    e.1 += 1;
+}
+
+fn prof_rows() -> Vec<(String, (u128, u64))> {
+    PROF.get_or_init(Default::default).lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect()
+}
+
 #[derive(Default, Clone, Copy)]
 pub(crate) struct FxHasher(u64);
 
@@ -1358,6 +1384,15 @@ pub fn compile<'a>(tree: &'a [Entry], files: &'a [String], dirs: &'a [std::path:
     o.inner_rows_cut();
     o.note_loose_clips(body);
     note("the rest", &mut laps);
+    if prof_on() {
+        let mut rows: Vec<(String, (u128, u64))> = prof_rows();
+        rows.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
+        let total: u128 = rows.iter().map(|(_, v)| v.0).sum();
+        eprintln!("profile · measured {:.0} ms", total as f64 / 1e6);
+        for (construct, (ns, calls)) in rows.into_iter().take(25) {
+            eprintln!("profile · {:.0} ms · {calls} x · {:.1} us each · {construct}", ns as f64 / 1e6, ns as f64 / 1e3 / calls.max(1) as f64);
+        }
+    }
     if timing {
         eprintln!("timing · compiling: {}", laps.iter().skip(1).map(|(w, ms)| format!("{w} {ms:.0} ms")).collect::<Vec<_>>().join(" · "));
     }
@@ -3558,7 +3593,20 @@ impl<'a> Compiler<'a> {
         for e in entries {
             let Entry::Node(n) = e else { continue };
             // An error does not stop the reading: it is noted and reading goes on, to report them all.
+            let measuring = prof_on();
+            let saved_child = if measuring { PROF_CHILD.with(|c| c.replace(0)) } else { 0 };
+            let started = std::time::Instant::now();
             let r = self.statement(n, &mut clips);
+            if measuring {
+                let total = started.elapsed().as_nanos();
+                let children = PROF_CHILD.with(|c| c.get());
+                PROF_CHILD.with(|c| c.set(saved_child + total));
+                let construct = match n.head.first().map(|t| &t.kind) {
+                    Some(TokenKind::Id(w)) => w.clone(),
+                    _ => "other".to_string(),
+                };
+                prof_add(construct, total.saturating_sub(children));
+            }
             let mut left = LEFTOVER.with(|l| std::mem::take(&mut *l.borrow_mut()));
             left.sort_unstable();
             match r {
